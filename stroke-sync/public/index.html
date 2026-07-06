@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>stroke-sync · live motion → Autoblow Ultra</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <h1>stroke&#8288;-&#8288;sync</h1>
+      <span class="tagline">live cam motion → Autoblow&nbsp;Ultra</span>
+      <span id="connDot" class="dot dot--off" title="disconnected"></span>
+    </header>
+
+    <div class="safety" id="safetyBanner">
+      <strong>Safety:</strong> This drives a physical device on a person. Keep the
+      <em>STOP</em> button in reach, start with a low speed cap, and the device's own pause button always overrides.
+    </div>
+
+    <main class="grid">
+      <!-- ───────── VIDEO / ANALYSIS ───────── -->
+      <section class="card card--video">
+        <div class="card__head">
+          <h2>Video source</h2>
+          <div class="seg" role="group" aria-label="source">
+            <button data-src="screen" class="seg__btn is-active">Tab / screen</button>
+            <button data-src="camera" class="seg__btn">Webcam</button>
+            <button data-src="file" class="seg__btn">File</button>
+          </div>
+        </div>
+
+        <p class="hint hint--top" id="captureHint">
+          For Stripchat: press <b>Start source</b>, then in the picker choose the
+          <b>browser tab</b> playing the stream. If the capture is black, the site is DRM-protected and can't be read.
+        </p>
+
+        <div class="stage" id="stage">
+          <video id="video" playsinline muted></video>
+          <canvas id="overlay"></canvas>
+          <div class="stage__hint" id="stageHint">Choose a source and press <b>Start source</b>.</div>
+        </div>
+
+        <div class="row">
+          <button id="startSource" class="btn">Start source</button>
+          <button id="stopSource" class="btn btn--ghost" disabled>Stop source</button>
+          <input id="fileInput" type="file" accept="video/*" hidden />
+          <label class="check"><input type="checkbox" id="roiEnable" checked /> Region of interest</label>
+          <button id="roiReset" class="btn btn--ghost btn--sm">Full frame</button>
+        </div>
+
+        <div class="readout">
+          <div class="stat"><span class="stat__k">Strokes / min</span><span class="stat__v" id="statSpm">—</span></div>
+          <div class="stat"><span class="stat__k">Axis</span><span class="stat__v" id="statAxis">—</span></div>
+          <div class="stat"><span class="stat__k">Amplitude</span><span class="stat__v" id="statAmp">—</span></div>
+          <div class="stat"><span class="stat__k">Confidence</span><span class="stat__v" id="statConf">—</span></div>
+        </div>
+        <canvas id="wave" class="wave" width="600" height="70"></canvas>
+      </section>
+
+      <!-- ───────── DEVICE ───────── -->
+      <section class="card card--device">
+        <div class="card__head"><h2>Device</h2></div>
+
+        <div class="row">
+          <input id="token" class="input" type="password" placeholder="Autoblow device token" autocomplete="off" />
+          <button id="connect" class="btn">Connect</button>
+        </div>
+        <p class="hint" id="deviceHint">
+          Find your token in the Autoblow app.
+          <a href="https://autoblowme.com/autoblow-ultra/find-device-token" target="_blank" rel="noreferrer">How?</a>
+        </p>
+
+        <div class="gauge">
+          <div class="gauge__bar"><div class="gauge__fill" id="gaugeFill"></div></div>
+          <div class="gauge__label"><span>Target speed</span><span id="gaugeVal">0</span></div>
+        </div>
+        <div class="rangebar" title="Stroke range (min–max position)">
+          <div class="rangebar__track"><div class="rangebar__sel" id="rangeSel"></div></div>
+          <div class="gauge__label"><span>Stroke range</span><span id="rangeVal">0–100</span></div>
+        </div>
+
+        <div class="controlrow">
+          <button id="start" class="btn btn--go" disabled>START control</button>
+          <button id="stop" class="btn btn--stop" disabled>STOP</button>
+        </div>
+        <p class="hint" id="statusLine">Not connected.</p>
+      </section>
+
+      <!-- ───────── MAPPING / TUNING ───────── -->
+      <section class="card card--map">
+        <div class="card__head">
+          <h2>Tuning</h2>
+          <div class="seg seg--sm" role="group" aria-label="profile">
+            <button data-profile="cam" class="seg__btn is-active">Live cam</button>
+            <button data-profile="clip" class="seg__btn">Edited clip</button>
+          </div>
+        </div>
+
+        <div class="fieldset">
+          <span class="fieldset__l">Motion axis</span>
+          <div class="seg seg--sm">
+            <button data-axis="auto" class="seg__btn is-active">Auto</button>
+            <button data-axis="v" class="seg__btn">Vertical</button>
+            <button data-axis="h" class="seg__btn">Horizontal</button>
+          </div>
+        </div>
+
+        <label class="slider">
+          <span>Idle below <b id="minSpmV">30</b> spm</span>
+          <input type="range" id="minSpm" min="0" max="200" value="30" />
+        </label>
+        <label class="slider">
+          <span>Full speed at <b id="maxSpmV">180</b> spm</span>
+          <input type="range" id="maxSpm" min="30" max="400" value="180" />
+        </label>
+        <div class="split">
+          <label class="slider">
+            <span>Min speed <b id="floorV">0</b></span>
+            <input type="range" id="floor" min="0" max="100" value="0" />
+          </label>
+          <label class="slider">
+            <span>Max speed cap <b id="ceilV">70</b></span>
+            <input type="range" id="ceil" min="0" max="100" value="70" />
+          </label>
+        </div>
+        <div class="split">
+          <label class="slider">
+            <span>Smoothing / ramp <b id="rampV">5</b></span>
+            <input type="range" id="ramp" min="1" max="40" value="5" />
+          </label>
+          <label class="slider">
+            <span>Window <b id="windowV">2.5</b>s</span>
+            <input type="range" id="window" min="15" max="60" value="25" />
+          </label>
+        </div>
+
+        <label class="check check--block">
+          <input type="checkbox" id="spike" checked /> Reject tip/emote flashes &amp; cuts
+        </label>
+        <label class="check check--block">
+          <input type="checkbox" id="ampRange" checked /> Map amplitude → stroke range
+        </label>
+        <label class="slider" id="ampGainWrap">
+          <span>Range gain <b id="ampGainV">100</b>%</span>
+          <input type="range" id="ampGain" min="20" max="100" value="100" />
+        </label>
+        <label class="check check--block">
+          <input type="checkbox" id="invert" /> Invert (fast video → slow device)
+        </label>
+
+        <div class="row row--end">
+          <button id="savePreset" class="btn btn--ghost btn--sm">Save as default</button>
+        </div>
+      </section>
+    </main>
+
+    <footer class="foot">
+      Analysis runs entirely in your browser; the device token stays on your machine.
+      Not affiliated with Autoblow. Respect the platform's terms and the performer.
+    </footer>
+
+    <script type="module" src="app.js"></script>
+  </body>
+</html>
