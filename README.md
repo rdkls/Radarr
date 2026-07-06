@@ -1,8 +1,10 @@
-# stroke-sync
+# autoblow-live
 
 Live video **motion analysis** that drives an **Autoblow AI Ultra** in real time.
 Built for **live cam streams** (Stripchat-style): capture the browser tab, and it
 follows the rhythm of the action and drives the device to match.
+
+**Zero npm dependencies.** One small local Node process, no `npm install` needed.
 
 > ⚠️ **Safety first.** This controls a physical device on a person. Start with a
 > low speed cap, keep the on-screen **STOP** in reach, and the device's own pause
@@ -10,58 +12,79 @@ follows the rhythm of the action and drives the device to match.
 
 ---
 
+## Run it
+
+```bash
+cd autoblow-live
+node server.mjs
+# open http://localhost:3000
+```
+
+That's it — no install step. Requires **Node.js 18+** (for the built-in
+`fetch`). Optionally copy `.env.example` to `.env` and set
+`AUTOBLOW_DEVICE_TOKEN`.
+
+## Does this "run locally"? What's the server for?
+
+Yes — everything runs on your machine; nothing is uploaded anywhere. The only
+remote thing is **Autoblow's own cloud API**, which the device itself requires
+(the Ultra has no local/LAN control API — commands go via their cluster).
+
+The tiny local Node process (`server.mjs`, ~1 file, no dependencies) does just
+two things, both local:
+
+1. **Serves the page** to your browser on `localhost`. Browsers only allow
+   camera/screen capture from a secure context (`https` or `localhost`) — **not**
+   from a double-clicked `file://` page — so the page has to be served, not
+   opened directly.
+2. **Relays** the browser's commands to Autoblow's cloud, which sidesteps
+   browser **CORS** restrictions and keeps your device token off the page.
+
+It binds `localhost` and talks to nothing but your browser and Autoblow.
+(Could it be pure browser-only with no Node at all? Only if Autoblow's API sends
+permissive CORS headers *and* you still serve the page over `localhost` some
+other way — the Node process is simply the no-install way to guarantee both.)
+
 ## How it works
 
 ```
  browser tab ──▶ getDisplayMedia ──▶ motion analysis (auto axis) ──▶ target speed + range
  (Stripchat)      (you pick the tab)   grayscale downscale, dual-axis      │  (throttled ~8/s)
                                        centroid → autocorrelation          ▼
-                                                                     local server ──▶ Autoblow cloud API
-                                                                     (@xsense/autoblow-sdk,   │
-                                                                      coalesces to a          ▼
-                                                                      rate-limited trickle)  your Ultra
+                                                                  local relay (server.mjs) ──▶ Autoblow cloud
+                                                                  coalesces to a few writes/s     │
+                                                                  (respects the 429 limit)        ▼
+                                                                                              your Ultra
 ```
 
 - **Motion analysis (`public/motion.js`)** runs entirely in your browser. Each
   frame is shrunk to a 64×48 grayscale buffer; the frame-to-frame difference
   gives a *motion-weighted centroid* on **both** axes. Whichever axis is more
   convincingly periodic drives the output (with hysteresis so it doesn't
-  flip-flop). A rolling window (~2.5 s for cams) is autocorrelated to recover
-  the stroke frequency (→ strokes/min); its robust peak-to-peak gives the
-  amplitude (→ stroke range).
+  flip-flop). A rolling window (~2.5 s for cams) is autocorrelated — with
+  parabolic peak interpolation — to recover the stroke frequency (→ strokes/min);
+  its robust peak-to-peak gives the amplitude (→ stroke range).
 - **Cut / overlay rejection.** Tip animations, emote spam and hard cuts show up
   as frame-difference outliers and are dropped so they don't inject phantom
   speed.
-- **The control server (`server.mjs`)** holds the device connection so your
-  token never leaves your machine (and there are no browser CORS issues). It
-  **coalesces** the fast stream of target updates into a few writes per second,
-  because the cloud API rate-limits (`429`).
+- **The relay (`server.mjs` + `autoblow.mjs`)** holds the device connection so
+  your token never leaves your machine, and **coalesces** the fast stream of
+  target updates into a few writes per second (the cloud API rate-limits, `429`).
 - The physical **pause button** and disconnects are forwarded over SSE and
   immediately stop software control.
 
 The real-time device call is `PUT autoblow/oscillate { speed, minY, maxY }`
-(speed `0–100`), via `Ultra.oscillateSet()` in the SDK.
+(speed `0–100`).
 
 ## Requirements
 
-- Node.js 18+ (uses global `fetch`).
+- Node.js 18+.
 - An Autoblow AI Ultra, powered on and online.
 - Your **device token** — from the Autoblow app
   ([guide](https://autoblowme.com/autoblow-ultra/find-device-token)).
 - **Chrome or Edge** (best `getDisplayMedia` tab-capture support).
 
-## Run it
-
-```bash
-cd stroke-sync
-npm install
-npm start
-# open http://localhost:3000
-```
-
-Optionally copy `.env.example` to `.env` and set `AUTOBLOW_DEVICE_TOKEN`.
-
-### Using it with a live cam
+## Using it with a live cam
 
 1. **Device** panel → paste token → **Connect**.
 2. Open the Stripchat stream in **another browser tab**.
@@ -69,8 +92,7 @@ Optionally copy `.env.example` to `.env` and set `AUTOBLOW_DEVICE_TOKEN`.
    that **tab**. (If the capture shows black, the site is DRM-protected and the
    pixels can't be read — nothing downstream can fix that.)
 4. Leave **Region of interest** on and **drag a box** over just the action —
-   this is the single biggest quality win on cluttered cam pages (crops out
-   chat, tip menus, borders).
+   the single biggest quality win on cluttered cam pages.
 5. Watch **Strokes / min**, the **Axis** indicator (↕ / ↔) and the waveform
    settle. Keep the **Live cam** profile.
 6. Tune, then press **START control**. **STOP** halts the device instantly.
@@ -99,20 +121,17 @@ yours to calibrate — dial the two spm sliders to the performer's pace.
 - **It follows rhythm, not exact position, ~1 s behind** (analysis window +
   network + device). Great for cams; it will briefly lurch on a hard cut before
   re-locking.
-- Best on a **single steady angle**. Rapid multi-angle editing, heavy zooms or
-  full-scene motion degrade the estimate — a tight **ROI** helps a lot.
+- Best on a **single steady angle**. A tight **ROI** helps a lot.
 - **DRM** is the one thing code can't beat: if tab capture is black, that site
-  renders through a protected path. Stripchat live is normally fine; some sites
-  are not.
-- Respect each platform's terms of service and the performer. This does no
-  recording — frames are analysed in memory and discarded.
+  renders through a protected path. Stripchat live is normally fine.
+- No recording — frames are analysed in memory and discarded. Respect each
+  platform's terms and the performer.
 
-## API reference used
+## API used
 
-From `@xsense/autoblow-sdk` (v2): `deviceInit(token)` →
 `GET latency.autoblowapi.com/autoblow/connected` (header `x-device-token`) →
-cluster URL; then `Ultra.oscillateStart()` /
-`oscillateSet(speed,minY,maxY)` (`PUT autoblow/oscillate`) / `oscillateStop()`,
-plus `goToPosition()` and the `/events/stream` SSE button events.
+cluster URL; then `PUT autoblow/oscillate` (start/stop/set), `PUT autoblow/goto`,
+`GET autoblow/state`, and the `/events/stream` SSE for hardware buttons. All
+implemented dependency-free in `autoblow.mjs`.
 
 Not affiliated with or endorsed by Autoblow.

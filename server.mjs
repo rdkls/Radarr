@@ -1,21 +1,21 @@
-// stroke-sync — local control server.
+// autoblow-live — local control server (zero npm dependencies).
 //
 // The browser does all the video analysis; this process owns the Autoblow
-// connection (so the device token never leaves your machine and there are no
-// CORS issues) and coalesces the stream of target-speed updates into a
-// rate-limited trickle the cloud API tolerates (it returns 429 if spammed).
+// connection (token stays local, no CORS) and coalesces the stream of
+// target-speed updates into a rate-limited trickle the cloud API tolerates
+// (it returns 429 if spammed). Uses only Node built-ins + ./autoblow.mjs.
 
 import http from "node:http";
-import { readFileSync, existsSync } from "node:fs";
+import { readFile, readFileSync, existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { dirname, join } from "node:path";
-import express from "express";
-import { deviceInit } from "@xsense/autoblow-sdk";
+import { dirname, join, normalize, extname } from "node:path";
+import { deviceInit } from "./autoblow.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
+const PUBLIC = join(__dirname, "public");
 
-// --- minimal .env loader (no dependency) -----------------------------------
-function loadDotEnv() {
+// --- minimal .env loader ---------------------------------------------------
+(function loadDotEnv() {
   const path = join(__dirname, ".env");
   if (!existsSync(path)) return;
   for (const raw of readFileSync(path, "utf8").split("\n")) {
@@ -24,29 +24,27 @@ function loadDotEnv() {
     const eq = line.indexOf("=");
     if (eq === -1) continue;
     const key = line.slice(0, eq).trim();
-    const val = line.slice(eq + 1).trim();
-    if (process.env[key] === undefined) process.env[key] = val;
+    if (process.env[key] === undefined) process.env[key] = line.slice(eq + 1).trim();
   }
-}
-loadDotEnv();
+})();
 
 const PORT = Number(process.env.PORT) || 3000;
 const MAX_WRITES_PER_SEC = Math.max(1, Number(process.env.DEVICE_MAX_WRITES_PER_SEC) || 5);
 
 // ---------------------------------------------------------------------------
-// DeviceController: owns the SDK connection and coalesces oscillate writes.
+// DeviceController: owns the connection and coalesces oscillate writes.
 // ---------------------------------------------------------------------------
 class DeviceController {
   constructor() {
     this.ultra = null;
     this.deviceInfo = null;
-    this.controlling = false; // true once the user hits START
+    this.controlling = false;
     this.pending = { speed: 0, minY: 0, maxY: 100 };
     this.lastSent = { speed: -1, minY: -1, maxY: -1 };
     this.lastError = null;
     this.flushTimer = null;
     this.sending = false;
-    this.listeners = new Set(); // SSE clients
+    this.listeners = new Set();
   }
 
   get connected() {
@@ -54,44 +52,29 @@ class DeviceController {
   }
 
   async connect(token) {
-    const result = await deviceInit(token);
-    if (result.deviceType !== "autoblow-ultra" || !result.ultra) {
-      throw new Error(`Connected device is "${result.deviceType}", not an Autoblow Ultra.`);
-    }
-    this.ultra = result.ultra;
-    this.deviceInfo = result.deviceInfo;
+    this.ultra = await deviceInit(token);
+    this.deviceInfo = this.ultra.deviceInfo;
     this.lastError = null;
-    this._wireDeviceEvents();
+    this.ultra.startEvents({
+      onButton: (name) => {
+        if (name === "pause-button-pressed") {
+          this.controlling = false;
+          this.setTarget({ speed: 0 });
+        }
+        this.broadcast(name, null);
+      },
+      onError: () => this.broadcast("device-stream-error", null),
+    });
     this._startFlushLoop();
     const state = await this.ultra.getState();
     return { deviceInfo: this.deviceInfo, state };
   }
 
-  _wireDeviceEvents() {
-    const ev = this.ultra.deviceEvents;
-    if (!ev) return;
-    const forward = (name) => (e) => this.broadcast(name, safeJson(e?.data));
-    ev.addEventListener("speed-up-button-pressed", forward("speed-up-button-pressed"));
-    ev.addEventListener("speed-down-button-pressed", forward("speed-down-button-pressed"));
-    ev.addEventListener("mode-button-pressed", forward("mode-button-pressed"));
-    // The physical pause button is a hardware kill-switch: reflect it in software.
-    ev.addEventListener("pause-button-pressed", () => {
-      this.controlling = false;
-      this.setTarget({ speed: 0 });
-      this.broadcast("pause-button-pressed", null);
-    });
-    ev.onerror = () => this.broadcast("device-stream-error", null);
-  }
-
-  // Set the desired oscillation target. Clamped + rounded; actually written to
-  // the device by the flush loop at a bounded rate.
   setTarget({ speed, minY, maxY }) {
     if (speed != null) this.pending.speed = clampInt(speed, 0, 100);
     if (minY != null) this.pending.minY = clampInt(minY, 0, 100);
     if (maxY != null) this.pending.maxY = clampInt(maxY, 0, 100);
-    if (this.pending.maxY <= this.pending.minY) {
-      this.pending.maxY = clampInt(this.pending.minY + 1, 1, 100);
-    }
+    if (this.pending.maxY <= this.pending.minY) this.pending.maxY = clampInt(this.pending.minY + 1, 1, 100);
   }
 
   async start() {
@@ -100,7 +83,6 @@ class DeviceController {
     try {
       await this.ultra.oscillateStart();
     } catch (err) {
-      // If it's already oscillating the device may reject start; that's fine.
       this.lastError = String(err?.message || err);
     }
   }
@@ -122,23 +104,19 @@ class DeviceController {
     return this.ultra.goToPosition(clampInt(position, 0, 100), clampInt(speed, 0, 100));
   }
 
-  async getState() {
-    if (!this.ultra) return null;
-    return this.ultra.getState();
+  getState() {
+    return this.ultra ? this.ultra.getState() : Promise.resolve(null);
   }
 
   _startFlushLoop() {
     if (this.flushTimer) return;
-    const interval = Math.round(1000 / MAX_WRITES_PER_SEC);
-    this.flushTimer = setInterval(() => this._flush(), interval);
+    this.flushTimer = setInterval(() => this._flush(), Math.round(1000 / MAX_WRITES_PER_SEC));
   }
 
   async _flush() {
     if (!this.ultra || !this.controlling || this.sending) return;
     const p = this.pending;
-    if (p.speed === this.lastSent.speed && p.minY === this.lastSent.minY && p.maxY === this.lastSent.maxY) {
-      return; // nothing changed since last write
-    }
+    if (p.speed === this.lastSent.speed && p.minY === this.lastSent.minY && p.maxY === this.lastSent.maxY) return;
     this.sending = true;
     const snapshot = { ...p };
     try {
@@ -151,13 +129,11 @@ class DeviceController {
         this.controlling = false;
         this.broadcast("device-disconnected", { error: this.lastError });
       }
-      // On rate-limit (429) we simply skip this tick and retry next interval.
     } finally {
       this.sending = false;
     }
   }
 
-  // --- SSE fan-out ---------------------------------------------------------
   addListener(res) {
     this.listeners.add(res);
     res.on("close", () => this.listeners.delete(res));
@@ -181,112 +157,130 @@ function clampInt(v, lo, hi) {
   return Math.min(hi, Math.max(lo, v));
 }
 
-function safeJson(str) {
-  try {
-    return JSON.parse(str);
-  } catch {
-    return str ?? null;
+// ---------------------------------------------------------------------------
+// HTTP helpers
+// ---------------------------------------------------------------------------
+const MIME = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".ico": "image/x-icon",
+};
+
+function sendJson(res, status, obj) {
+  res.writeHead(status, { "Content-Type": "application/json; charset=utf-8" });
+  res.end(JSON.stringify(obj));
+}
+
+function readBody(req) {
+  return new Promise((resolve) => {
+    let data = "";
+    req.on("data", (c) => {
+      data += c;
+      if (data.length > 1e6) req.destroy();
+    });
+    req.on("end", () => {
+      try {
+        resolve(data ? JSON.parse(data) : {});
+      } catch {
+        resolve({});
+      }
+    });
+    req.on("error", () => resolve({}));
+  });
+}
+
+function serveStatic(res, pathname) {
+  const rel = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
+  const filePath = normalize(join(PUBLIC, rel));
+  if (!filePath.startsWith(PUBLIC)) {
+    res.writeHead(403).end("Forbidden");
+    return;
   }
+  readFile(filePath, (err, buf) => {
+    if (err) {
+      res.writeHead(404, { "Content-Type": "text/plain" }).end("Not found");
+      return;
+    }
+    res.writeHead(200, { "Content-Type": MIME[extname(filePath)] || "application/octet-stream" });
+    res.end(buf);
+  });
 }
 
 // ---------------------------------------------------------------------------
-// HTTP API
-// ---------------------------------------------------------------------------
 const controller = new DeviceController();
-const app = express();
-app.use(express.json());
-app.use(express.static(join(__dirname, "public")));
 
-app.get("/api/config", (_req, res) => {
-  res.json({
-    hasSavedToken: !!process.env.AUTOBLOW_DEVICE_TOKEN,
-    maxWritesPerSec: MAX_WRITES_PER_SEC,
-  });
-});
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url, `http://${req.headers.host}`);
+  const { pathname } = url;
+  const method = req.method;
 
-app.get("/api/status", (_req, res) => {
-  res.json({
-    connected: controller.connected,
-    controlling: controller.controlling,
-    deviceInfo: controller.deviceInfo,
-    pending: controller.pending,
-    lastSent: controller.lastSent,
-    lastError: controller.lastError,
-  });
-});
+  if (!pathname.startsWith("/api/")) return serveStatic(res, pathname);
 
-app.post("/api/connect", async (req, res) => {
-  const token = (req.body?.token || process.env.AUTOBLOW_DEVICE_TOKEN || "").trim();
-  if (!token) return res.status(400).json({ error: "A device token is required." });
   try {
-    const info = await controller.connect(token);
-    res.json({ ok: true, ...info });
+    if (method === "GET" && pathname === "/api/config") {
+      return sendJson(res, 200, { hasSavedToken: !!process.env.AUTOBLOW_DEVICE_TOKEN, maxWritesPerSec: MAX_WRITES_PER_SEC });
+    }
+    if (method === "GET" && pathname === "/api/status") {
+      return sendJson(res, 200, {
+        connected: controller.connected,
+        controlling: controller.controlling,
+        deviceInfo: controller.deviceInfo,
+        pending: controller.pending,
+        lastSent: controller.lastSent,
+        lastError: controller.lastError,
+      });
+    }
+    if (method === "POST" && pathname === "/api/connect") {
+      const body = await readBody(req);
+      const token = (body?.token || process.env.AUTOBLOW_DEVICE_TOKEN || "").trim();
+      if (!token) return sendJson(res, 400, { error: "A device token is required." });
+      try {
+        const info = await controller.connect(token);
+        return sendJson(res, 200, { ok: true, ...info });
+      } catch (err) {
+        return sendJson(res, err?.status || 502, { error: String(err?.message || err) });
+      }
+    }
+    if (method === "POST" && pathname === "/api/control/start") {
+      await controller.start();
+      return sendJson(res, 200, { ok: true });
+    }
+    if (method === "POST" && pathname === "/api/control/stop") {
+      await controller.stop();
+      return sendJson(res, 200, { ok: true });
+    }
+    if (method === "POST" && pathname === "/api/target") {
+      const body = await readBody(req);
+      controller.setTarget(body || {});
+      return sendJson(res, 200, { ok: true, pending: controller.pending, controlling: controller.controlling });
+    }
+    if (method === "POST" && pathname === "/api/goto") {
+      const body = await readBody(req);
+      const result = await controller.goto(body?.position, body?.speed);
+      return sendJson(res, 200, { ok: true, result });
+    }
+    if (method === "GET" && pathname === "/api/state") {
+      return sendJson(res, 200, { ok: true, state: await controller.getState() });
+    }
+    if (method === "GET" && pathname === "/api/events") {
+      res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache", Connection: "keep-alive" });
+      res.write(": connected\n\n");
+      return controller.addListener(res);
+    }
+    return sendJson(res, 404, { error: "Not found" });
   } catch (err) {
-    res.status(502).json({ error: String(err?.message || err) });
+    return sendJson(res, err?.status || 400, { error: String(err?.message || err) });
   }
 });
 
-app.post("/api/control/start", async (_req, res) => {
-  try {
-    await controller.start();
-    res.json({ ok: true });
-  } catch (err) {
-    res.status(400).json({ error: String(err?.message || err) });
-  }
-});
-
-app.post("/api/control/stop", async (_req, res) => {
-  try {
-    await controller.stop();
-    res.json({ ok: true });
-  } catch (err) {
-    res.status(400).json({ error: String(err?.message || err) });
-  }
-});
-
-// The hot path: the browser posts target speed + stroke range many times a
-// second. We just record it; the flush loop rate-limits actual device writes.
-app.post("/api/target", (req, res) => {
-  const { speed, minY, maxY } = req.body || {};
-  controller.setTarget({ speed, minY, maxY });
-  res.json({ ok: true, pending: controller.pending, controlling: controller.controlling });
-});
-
-app.post("/api/goto", async (req, res) => {
-  const { position, speed } = req.body || {};
-  try {
-    const result = await controller.goto(position, speed);
-    res.json({ ok: true, result });
-  } catch (err) {
-    res.status(400).json({ error: String(err?.message || err) });
-  }
-});
-
-app.get("/api/state", async (_req, res) => {
-  try {
-    res.json({ ok: true, state: await controller.getState() });
-  } catch (err) {
-    res.status(400).json({ error: String(err?.message || err) });
-  }
-});
-
-app.get("/api/events", (req, res) => {
-  res.writeHead(200, {
-    "Content-Type": "text/event-stream",
-    "Cache-Control": "no-cache",
-    Connection: "keep-alive",
-  });
-  res.write(": connected\n\n");
-  controller.addListener(res);
-});
-
-const server = http.createServer(app);
 server.listen(PORT, () => {
-  console.log(`\n  stroke-sync running →  http://localhost:${PORT}\n`);
+  console.log(`\n  autoblow-live running →  http://localhost:${PORT}\n`);
   if (process.env.AUTOBLOW_DEVICE_TOKEN) console.log("  Using device token from environment.");
 });
 
-// Belt-and-suspenders: try to stop the device if we're killed.
 for (const sig of ["SIGINT", "SIGTERM"]) {
   process.on(sig, async () => {
     try {
